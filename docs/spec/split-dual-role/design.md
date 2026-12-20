@@ -1,6 +1,12 @@
 # Halcyon Ferris: runtime switch between dongle mode and standalone mode
 
-Status: DESIGN APPROVED (2026-09-24)
+Status: DESIGN APPROVED (2026-09-24). Amendment 1 (2026-10-13, revised
+2026-12-20): no-dongle fallback and left-first dongle rule — see the two
+components marked *Amendment 1* and the updated edge cases. The 2026-10-13
+draft used a held key chord for the offline switch; it was never built and is
+replaced by the automatic fallback. Left-half part implemented 2026-12-20
+and confirmed on hardware (fallback to standalone with the dongle away); the
+dongle rule is not implemented yet.
 
 ## Goal
 
@@ -21,6 +27,15 @@ Three keys on the existing BT row of the shared keymap drive it:
 | `&bt BT_SEL 1` | `&split_mode HOST 1`  | standalone, host profile 1 (Vision Pro) |
 | `&bt BT_SEL 2` | `&split_mode HOST 2`  | standalone, host profile 2 (macOS)   |
 | `&bt BT_CLR`   | unchanged        | clears the active host profile of whoever runs the keymap |
+
+In dongle mode these keys are interpreted by the dongle. When the dongle is
+off or out of range, the left half (a pure split peripheral then) runs no
+keymap, so no key can reach the switch. Instead the left half falls back by
+itself (Amendment 1): when its known dongle has not been connected for 5 s
+(after boot, wake from sleep, or a dropped link) it persists standalone mode
+on host profile 1 and reboots into it. From there its own keymap offers all
+three keys again. The fallback is sticky: the half stays standalone until the
+dongle key is pressed.
 
 ## Non-goals
 
@@ -196,7 +211,68 @@ decision; a mode change always reboots the left half.
   switch. The running role is fixed at boot and never changes before the reboot. The work item
   also stops any running scan or advertising before dropping links.
 
+### Component: no-dongle fallback (fork, part of `ZMK_SPLIT_ROLE_DYNAMIC`) — *Amendment 1*
+
+Purpose: let the left half leave dongle mode when no dongle is reachable,
+without running the keymap and without any extra scanning or advertising.
+
+- Kconfig: `ZMK_SPLIT_ROLE_DYNAMIC_FALLBACK_MS` (default 0 = off, so the fork
+  default is unchanged) and `ZMK_SPLIT_ROLE_DYNAMIC_FALLBACK_PROFILE`
+  (default 0). The Halcyon dual left target sets 5000 and 1 in `build.yaml`.
+- `src/split/mode_fallback.c` (compiled under `ZMK_SPLIT_ROLE_DYNAMIC`, empty
+  when the timeout is 0): one delayable work item. It is armed when the
+  `split` settings are committed at boot and on every
+  `zmk_split_peripheral_status_changed` with `connected == false`; a
+  `connected == true` event cancels it. It only arms, and only fires, when the
+  half runs as a peripheral, a dongle address has been learned (otherwise
+  first pairing would be cut off) and no switch is pending. On expiry it
+  re-checks those guards and "no central connected", then calls the shared
+  switch entry point with standalone + the fallback profile.
+- Shared entry point: the switch work in `behavior_split_mode.c` moved into
+  `src/split/role.c` as `int zmk_split_role_request_mode(enum zmk_split_mode,
+  bool set_profile, uint8_t profile)`, with the same semantics as before
+  (persist profile then mode from the system work queue, switch-pending guard,
+  stop scan/adv, drop links, reboot; `-EBUSY` while a switch is in progress).
+  The behavior is a thin caller. No behavior change for the key path.
+- Power: one timer, no radio activity until the switch itself. After the
+  switch the half is a central, with standalone-mode power use.
+- Accepted costs: any 5 s without the dongle while the half is awake (laptop
+  off with the dongle unpowered, out of range, an unusually slow reconnect
+  after wake) flips it to standalone, and it then connects to the profile 1
+  host if that is nearby. Coming back takes one press of the dongle key.
+  Pressing the dongle key with no dongle around is harmless: the half reboots
+  into dongle mode, waits 5 s and falls back again.
+
 ### Component: dongle gate (fork, Kconfig `ZMK_SPLIT_CENTRAL_MODE_GATE`, default n)
+
+*Amendment 1 — left-first rule (not implemented yet).* The dongle cannot rely
+on seeing the switch command (the fallback happens exactly when the dongle is
+not there). It therefore derives
+"standalone" from the left half's absence instead of from a stored mode:
+
+- `zmk_split_central_mode_gate_allows(addr)`: if `left_slot` is unknown, or
+  `addr` is `left_slot`'s address, allow. Otherwise allow only while the
+  `left_slot` peripheral is currently connected (`PERIPHERAL_SLOT_STATE_CONNECTED`).
+  In standalone mode the left half never connects to the dongle, so the right
+  half is refused for as long as that lasts and no signalling is needed. The
+  refused right half keeps advertising and the left half takes it.
+- `split/mode` is no longer persisted on the dongle; only `split/left_slot`
+  is. The mode survives only in RAM: the command path sets it to standalone
+  (record `left_slot`, drop every peripheral after the forwarded command went
+  out, ignore reconnects while that disconnect is pending) and the left half
+  reconnecting sets it back to dongle. While the RAM mode is standalone the
+  right half is refused even if the left half's link has not finished
+  dropping yet. After a dongle reboot the RAM mode is dongle and the
+  left-first rule alone decides.
+- Visible cost in dongle mode: after both halves slept, a right-half keypress
+  alone does not reconnect the right half until the left half has reconnected
+  (typically the next left keypress, under 2 s). Connections already up are
+  never dropped by this rule.
+- Still open: a dongle that has never seen a `&split_mode` press has no
+  `left_slot` and the gate stays open. One online switch fixes that
+  permanently.
+
+Original gate description (superseded where it conflicts with the above):
 
 - Persists `split/mode` and `split/left_slot`.
 - `split_central_device_found` (and the reconnect-by-address path) consults
@@ -251,10 +327,16 @@ decision; a mode change always reboots the left half.
 
 - **Right half asleep during a switch.** It wakes, advertises to both
   centrals, only the active one may connect. Handled.
-- **Dongle unplugged during a switch to standalone.** It never learns the
-  mode and will take the right half when plugged back in. Recovery: press the
-  dongle key, then the standalone key, with the left half at hand. Documented,
-  not solved.
+- **Dongle unplugged during a switch to standalone, or the left half fell
+  back on its own.** The dongle never sees the command. With the left-first
+  rule (Amendment 1) it refuses the right half anyway, because the left half
+  is not connected to it. Until that rule is built, a powered dongle in range
+  takes the right half; pressing the dongle key on the left recovers.
+- **Dongle connects during the 5 s.** The connect event cancels the timer,
+  and the expiry re-checks "no central connected" before switching.
+- **False fallback** (dongle present but slower than 5 s): the half ends up
+  standalone; one press of the dongle key returns it. Raise
+  `ZMK_SPLIT_ROLE_DYNAMIC_FALLBACK_MS` if this shows up in practice.
 - **First pairing in dongle mode.** The left half advertises openly. A host
   bonded in standalone mode may connect during that window; the host guard
   drops it.
@@ -276,7 +358,13 @@ decision; a mode change always reboots the left half.
   2. Dongle → standalone (Vision Pro), standalone → dongle, dongle →
      standalone (macOS), standalone profile switch without reboot.
   3. Switch with right half asleep.
-  4. Switch with dongle unplugged, then recovery sequence.
+  4. Switch with dongle unplugged; later plug it in with the right half
+     asleep, wake the right half alone: the dongle must not take it.
+  4a. Dongle off, left in dongle mode: wake or reset the left half and press
+     nothing. After about 5 s it reboots into standalone on profile 1; the
+     right half follows. Dongle connected: no fallback, however long it idles.
+     Standalone, press the dongle key with the dongle off: reboots to dongle
+     mode, falls back again after 5 s.
   5. Host guard: Mac bluetooth on, left half in dongle mode, no HID
      connection to the left half appears.
   6. Power: idle hour in dongle mode, battery delta compared with the current
