@@ -53,10 +53,10 @@ manifest:
       revision: c08969627245adeddbcdb6dfc1a4c167c04160e2 # main (2026-09-10)
     - name: zmk-unicode
       path: modules/zmk/unicode
-      revision: b8dc165b9a5a6358346a1d2598b9015a05d9b517 # main (2026-09-09)
+      revision: a1ee16236de5f912a57cd4fe619b0d63b94ea9e5 # main (2026-11-09)
 
     # Halcyon boards (wireless controller, dongle) and shields from splitkb.com
-    # Fork: dual-role display selection on top of splitkb main 0c1adbc (2026-09-17)
+    # Fork: dual-role display selection on top of splitkb main 89de50c (2026-12-09)
     - name: zmk-halcyon-module
       url: https://github.com/pfilipp/zmk-halcyon-module
       path: modules/zmk/halcyon
